@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from llm_gateway.auth import ClientIdentity, KeyAuthenticator
 from llm_gateway.cache import CacheLookupResult, ResponseCache
 from llm_gateway.errors import GatewayError, openai_error_body
+from llm_gateway.observability import GatewayMetrics
 from llm_gateway.rate_limit import (
     RateLimitDecision,
     RateLimiter,
@@ -50,11 +51,16 @@ def get_smart_router(request: Request) -> SmartRouter:
     return request.app.state.smart_router
 
 
+def get_metrics(request: Request) -> GatewayMetrics:
+    return request.app.state.metrics
+
+
 Router = Annotated[ModelRouter, Depends(get_router)]
 Authenticator = Annotated[KeyAuthenticator, Depends(get_authenticator)]
 Limiter = Annotated[RateLimiter, Depends(get_rate_limiter)]
 Cache = Annotated[ResponseCache, Depends(get_cache)]
 Smart = Annotated[SmartRouter, Depends(get_smart_router)]
+Metrics = Annotated[GatewayMetrics, Depends(get_metrics)]
 
 
 def get_current_client(
@@ -141,91 +147,142 @@ async def chat_completions(
     rate_limiter: Limiter,
     cache: Cache,
     smart_router: Smart,
+    metrics: Metrics,
     client: CurrentClient,
 ):
     started = time.perf_counter()
-
-    # exclude_unset=True：只转发客户端真正传了的字段，不额外添加默认值
-    payload = body.model_dump(exclude_unset=True)
-
-    # 1. M5 智能路由：当客户端请求 model="auto" 时，按复杂度动态决定目标模型
-    route_decision: RouteDecision | None = None
+    metrics.in_flight.inc()
+    in_flight_handed_off = False
     effective_model = body.model
-    if smart_router.should_route(body.model):
-        override_tier = request.headers.get("x-gateway-route-tier")
-        route_decision = smart_router.route(payload, override_tier=override_tier)
-        effective_model = route_decision.selected_model
-        payload = {**payload, "model": effective_model}
+    cache_status = "DISABLED"
 
-    # 2. M3 访问控制：按最终将调用的模型查权限，再查配额与限流（防止借 auto 越权调昂贵模型）
-    authenticator.check_model_access(client, effective_model)
-    decision, quota = await _enforce_limits(client, rate_limiter)
+    try:
+        # exclude_unset=True：只转发客户端真正传了的字段，不额外添加默认值
+        payload = body.model_dump(exclude_unset=True)
 
-    bypass_header = _should_bypass_cache_from_headers(request)
+        # 1. M5 智能路由：当客户端请求 model="auto" 时，按复杂度动态决定目标模型
+        route_decision: RouteDecision | None = None
+        if smart_router.should_route(body.model):
+            override_tier = request.headers.get("x-gateway-route-tier")
+            route_decision = smart_router.route(payload, override_tier=override_tier)
+            effective_model = route_decision.selected_model
+            payload = {**payload, "model": effective_model}
+            metrics.record_route_tier(route_decision.tier.value)
 
-    # 3. M4 两级缓存查找（L1 精确 → L2 语义）
-    lookup = await cache.lookup(payload, bypass_header=bypass_header)
-    if lookup.hit and lookup.response is not None:
-        hit_headers = {
-            "X-Gateway-Provider": "cache",
-            "X-Gateway-Model": effective_model,
-            "X-Gateway-Fallback": "false",
-            **rate_limit_headers(decision, quota),
-            **_cache_headers(lookup),
-            **route_headers(route_decision),
-        }
+        # 2. M3 访问控制：按最终将调用的模型查权限，再查配额与限流
+        authenticator.check_model_access(client, effective_model)
+        decision, quota = await _enforce_limits(client, rate_limiter)
+
+        bypass_header = _should_bypass_cache_from_headers(request)
+
+        # 3. M4 两级缓存查找（L1 精确 → L2 语义）
+        lookup = await cache.lookup(payload, bypass_header=bypass_header)
+        cache_status = lookup.status
+        metrics.record_cache_event(lookup.status)
+
+        if lookup.hit and lookup.response is not None:
+            hit_headers = {
+                "X-Gateway-Provider": "cache",
+                "X-Gateway-Model": effective_model,
+                "X-Gateway-Fallback": "false",
+                **rate_limit_headers(decision, quota),
+                **_cache_headers(lookup),
+                **route_headers(route_decision),
+            }
+            elapsed = time.perf_counter() - started
+            metrics.record_completion(
+                provider="cache",
+                model=effective_model,
+                status_code=200,
+                cache_status=lookup.status,
+                fallback=False,
+                stream=body.stream,
+                duration_seconds=elapsed,
+                ttft_seconds=elapsed if body.stream else None,
+            )
+            if not body.stream:
+                return JSONResponse(lookup.response, headers=hit_headers)
+            return StreamingResponse(
+                _cached_sse_stream(lookup.response),
+                media_type="text/event-stream",
+                headers={
+                    **hit_headers,
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        # 4. 缓存未命中 → 走 M2 路由器请求上游
         if not body.stream:
-            return JSONResponse(lookup.response, headers=hit_headers)
+            result = await model_router.chat_completion(payload)
+            await cache.store(payload, result.value, bypass_header=bypass_header)
+            prompt_toks, comp_toks, total_toks = _extract_usage_tokens(result.value)
+            if client is not None:
+                quota = await rate_limiter.record_tokens(
+                    client.key_id, total_toks, client.token_quota
+                )
+            metrics.record_completion(
+                provider=result.provider,
+                model=result.model,
+                status_code=200,
+                cache_status=lookup.status,
+                fallback=result.fallback_used,
+                stream=False,
+                duration_seconds=time.perf_counter() - started,
+                prompt_tokens=prompt_toks,
+                completion_tokens=comp_toks,
+            )
+            return JSONResponse(
+                result.value,
+                headers=_dispatch_headers(result, decision, quota, lookup, route_decision),
+            )
+
+        # 开启计费或可观测性时，尝试请上游在最后一个 SSE 包中附带真实 usage
+        stream_payload = payload
+        if "stream_options" not in payload:
+            stream_payload = {**payload, "stream_options": {"include_usage": True}}
+
+        result = await model_router.open_chat_stream(stream_payload)
+        headers = {
+            **_dispatch_headers(result, decision, quota, lookup, route_decision),
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        # in_flight 计数交接给 _relay_sse，在流真正结束时减一
+        in_flight_handed_off = True
         return StreamingResponse(
-            _cached_sse_stream(lookup.response),
+            _relay_sse(
+                result.value,
+                started=started,
+                provider=result.provider,
+                model=result.model,
+                fallback=result.fallback_used,
+                cache_status=lookup.status,
+                request_id=request.state.request_id,
+                metrics=metrics,
+                client=client,
+                rate_limiter=rate_limiter,
+                cache=cache,
+                cache_payload=payload,
+                bypass_header=bypass_header,
+            ),
             media_type="text/event-stream",
-            headers={
-                **hit_headers,
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
+            headers=headers,
         )
-
-    # 4. 缓存未命中 → 走 M2 路由器请求上游
-    if not body.stream:
-        result = await model_router.chat_completion(payload)
-        await cache.store(payload, result.value, bypass_header=bypass_header)
-        if client is not None:
-            tokens = _extract_total_tokens(result.value)
-            quota = await rate_limiter.record_tokens(client.key_id, tokens, client.token_quota)
-        return JSONResponse(
-            result.value,
-            headers=_dispatch_headers(result, decision, quota, lookup, route_decision),
+    except GatewayError as exc:
+        metrics.record_completion(
+            provider="gateway",
+            model=effective_model,
+            status_code=exc.status_code,
+            cache_status=cache_status,
+            fallback=False,
+            stream=body.stream,
+            duration_seconds=time.perf_counter() - started,
         )
-
-    # 开启计费时，尝试请上游在最后一个 SSE 包中附带真实 usage
-    stream_payload = payload
-    if client is not None and "stream_options" not in payload:
-        stream_payload = {**payload, "stream_options": {"include_usage": True}}
-
-    result = await model_router.open_chat_stream(stream_payload)
-    headers = {
-        **_dispatch_headers(result, decision, quota, lookup, route_decision),
-        "Cache-Control": "no-cache",
-        # 告诉 Nginx 等反向代理不要缓冲，否则用户会看到文字“一坨一坨”地蹦出来
-        "X-Accel-Buffering": "no",
-    }
-    return StreamingResponse(
-        _relay_sse(
-            result.value,
-            started=started,
-            provider=result.provider,
-            model=result.model,
-            request_id=request.state.request_id,
-            client=client,
-            rate_limiter=rate_limiter,
-            cache=cache,
-            cache_payload=payload,
-            bypass_header=bypass_header,
-        ),
-        media_type="text/event-stream",
-        headers=headers,
-    )
+        raise
+    finally:
+        if not in_flight_handed_off:
+            metrics.in_flight.dec()
 
 
 @router.get("/models")
@@ -288,25 +345,27 @@ async def _cached_sse_stream(cached_response: dict[str, Any]) -> AsyncIterator[b
     yield b"data: [DONE]\n\n"
 
 
-def _extract_total_tokens(data: object) -> int:
+def _extract_usage_tokens(data: object) -> tuple[int, int, int]:
+    """从响应字典中提取 (prompt_tokens, completion_tokens, total_tokens)。"""
     if not isinstance(data, dict):
-        return 0
+        return 0, 0, 0
     usage = data.get("usage")
     if not isinstance(usage, dict):
-        return 0
+        return 0, 0, 0
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
     total = usage.get("total_tokens")
-    if isinstance(total, int) and total >= 0:
-        return total
-    prompt = usage.get("prompt_tokens", 0)
-    completion = usage.get("completion_tokens", 0)
-    if isinstance(prompt, int) and isinstance(completion, int):
-        return max(0, prompt + completion)
-    return 0
+    p = prompt if isinstance(prompt, int) and prompt > 0 else 0
+    c = completion if isinstance(completion, int) and completion > 0 else 0
+    t = total if isinstance(total, int) and total > 0 else (p + c)
+    if t > 0 and p == 0 and c == 0:
+        c = t
+    return p, c, t
 
 
-def _sniff_sse_chunk(chunk: bytes) -> tuple[int | None, str]:
+def _sniff_sse_chunk(chunk: bytes) -> tuple[tuple[int, int, int] | None, str]:
     """轻量解析 SSE 块：提取上游上报的 usage（若有）和本块新增的文本内容。"""
-    exact_tokens: int | None = None
+    exact_usage: tuple[int, int, int] | None = None
     delta_parts: list[str] = []
     text = chunk.decode("utf-8", errors="ignore")
     for line in text.splitlines():
@@ -319,15 +378,15 @@ def _sniff_sse_chunk(chunk: bytes) -> tuple[int | None, str]:
             obj = json.loads(raw)
         except ValueError:
             continue
-        tokens = _extract_total_tokens(obj)
-        if tokens > 0:
-            exact_tokens = tokens
+        p, c, t = _extract_usage_tokens(obj)
+        if t > 0:
+            exact_usage = (p, c, t)
         choices = obj.get("choices") if isinstance(obj, dict) else None
         if isinstance(choices, list) and choices:
             delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
             if isinstance(delta, dict) and isinstance(delta.get("content"), str):
                 delta_parts.append(delta["content"])
-    return exact_tokens, "".join(delta_parts)
+    return exact_usage, "".join(delta_parts)
 
 
 async def _relay_sse(
@@ -336,7 +395,10 @@ async def _relay_sse(
     started: float,
     provider: str,
     model: str,
+    fallback: bool,
+    cache_status: str,
     request_id: str,
+    metrics: GatewayMetrics,
     client: ClientIdentity | None = None,
     rate_limiter: RateLimiter | None = None,
     cache: ResponseCache | None = None,
@@ -345,34 +407,39 @@ async def _relay_sse(
 ) -> AsyncIterator[bytes]:
     """把上游的 SSE 数据流原样转发给客户端：收到一块就立刻发一块，不在网关里攒着。"""
     first_chunk_at: float | None = None
-    reported_tokens: int | None = None
+    reported_usage: tuple[int, int, int] | None = None
     collected_parts: list[str] = []
     stream_ok = True
-    need_sniff = (client is not None) or (cache is not None and cache.enabled)
     try:
         async for chunk in resp.aiter_bytes():
             if first_chunk_at is None:
                 first_chunk_at = time.perf_counter()
-            if need_sniff:
-                exact, delta_text = _sniff_sse_chunk(chunk)
-                if exact is not None:
-                    reported_tokens = exact
-                if delta_text:
-                    collected_parts.append(delta_text)
+            usage, delta_text = _sniff_sse_chunk(chunk)
+            if usage is not None:
+                reported_usage = usage
+            if delta_text:
+                collected_parts.append(delta_text)
             yield chunk
     except httpx.HTTPError as exc:
         stream_ok = False
-        # 流已经开始了，状态码 200 早就发出去了，此时不能再 Fallback，只能在流里补一条错误事件
         logger.warning("上游数据流中断（provider=%s request_id=%s）：%r", provider, request_id, exc)
         error = openai_error_body(f"上游数据流中断：{type(exc).__name__}", "upstream_error")
         yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n".encode()
     finally:
-        # 无论正常结束、上游出错，还是客户端中途断开，都要关闭上游连接，否则连接会泄漏
         await resp.aclose()
+        metrics.in_flight.dec()
+
         full_text = "".join(collected_parts)
+        if reported_usage is not None:
+            p_toks, c_toks, total_toks = reported_usage
+        else:
+            p_toks = 0
+            c_toks = max(1, len(full_text) // 2) if full_text else 0
+            total_toks = c_toks
+
         if client is not None and rate_limiter is not None:
-            tokens = reported_tokens if reported_tokens is not None else max(1, len(full_text) // 2)
-            await rate_limiter.record_tokens(client.key_id, tokens, client.token_quota)
+            await rate_limiter.record_tokens(client.key_id, total_toks, client.token_quota)
+
         if (
             stream_ok
             and cache is not None
@@ -392,16 +459,33 @@ async def _relay_sse(
                     }
                 ],
             }
-            if reported_tokens is not None:
-                synthetic_resp["usage"] = {"total_tokens": reported_tokens}
+            if total_toks > 0:
+                synthetic_resp["usage"] = {
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": total_toks,
+                }
             await cache.store(cache_payload, synthetic_resp, bypass_header=bypass_header)
-        total_ms = (time.perf_counter() - started) * 1000
-        first_ms = (first_chunk_at - started) * 1000 if first_chunk_at else -1
+
+        total_sec = time.perf_counter() - started
+        ttft_sec = (first_chunk_at - started) if first_chunk_at is not None else None
+        metrics.record_completion(
+            provider=provider,
+            model=model,
+            status_code=200 if stream_ok else 502,
+            cache_status=cache_status,
+            fallback=fallback,
+            stream=True,
+            duration_seconds=total_sec,
+            ttft_seconds=ttft_sec,
+            prompt_tokens=p_toks,
+            completion_tokens=c_toks,
+        )
         logger.info(
             "流式请求结束 provider=%s model=%s 首包延迟=%.0fms 总耗时=%.0fms request_id=%s",
             provider,
             model,
-            first_ms,
-            total_ms,
+            (ttft_sec * 1000) if ttft_sec is not None else -1,
+            total_sec * 1000,
             request_id,
         )

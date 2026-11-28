@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from llm_gateway import __version__
 from llm_gateway.auth import KeyAuthenticator
@@ -34,6 +34,7 @@ from llm_gateway.config import (
     load_routing_config,
 )
 from llm_gateway.errors import GatewayError, openai_error_body
+from llm_gateway.observability import GatewayMetrics
 from llm_gateway.rate_limit import InMemoryRateLimiter, RateLimiter, RedisRateLimiter
 from llm_gateway.router import ModelRouter
 from llm_gateway.routes import chat
@@ -82,6 +83,7 @@ def create_app(
     cache: ResponseCache | None = None,
     embedder: Embedder | None = None,
     smart_router: SmartRouter | None = None,
+    metrics: GatewayMetrics | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -138,6 +140,7 @@ def create_app(
             simple_threshold=settings.smart_route_simple_threshold,
             complex_threshold=settings.smart_route_complex_threshold,
         )
+        app.state.metrics = metrics or GatewayMetrics()
 
         logger.info(
             "网关已启动，上游=%s 鉴权=%s 限流=%s 缓存=%s",
@@ -204,6 +207,15 @@ def create_app(
     @app.get("/health/routing")
     async def health_routing(request: Request):
         return {"routing": request.app.state.smart_router.stats()}
+
+    @app.get("/health/cost")
+    async def health_cost(request: Request):
+        return {"cost": request.app.state.metrics.cost_summary()}
+
+    @app.get("/metrics")
+    async def prometheus_metrics(request: Request):
+        body, content_type = request.app.state.metrics.render_prometheus()
+        return Response(content=body, media_type=content_type)
 
     app.include_router(chat.router)
     return app

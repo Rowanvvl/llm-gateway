@@ -1,0 +1,68 @@
+{
+  "title": "LLM Gateway 可观测性看板",
+  "uid": "llm-gateway-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "QPS（按模型）",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "sum by (model) (rate(llm_gateway_requests_total[1m]))",
+          "legendFormat": "{{model}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "流式首字延迟 TTFT P95（秒）",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, model) (rate(llm_gateway_ttft_seconds_bucket[5m])))",
+          "legendFormat": "{{model}} P95"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "缓存命中分布",
+      "type": "piechart",
+      "gridPos": {"x": 0, "y": 8, "w": 8, "h": 8},
+      "targets": [
+        {
+          "expr": "sum by (status) (llm_gateway_cache_events_total)",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "智能路由档位分流",
+      "type": "piechart",
+      "gridPos": {"x": 8, "y": 8, "w": 8, "h": 8},
+      "targets": [
+        {
+          "expr": "sum by (tier) (llm_gateway_route_decisions_total)",
+          "legendFormat": "{{tier}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "累计估算成本（USD）",
+      "type": "stat",
+      "gridPos": {"x": 16, "y": 8, "w": 8, "h": 8},
+      "targets": [
+        {
+          "expr": "sum(llm_gateway_cost_usd_total)"
+        }
+      ]
+    }
+  ]
+}
