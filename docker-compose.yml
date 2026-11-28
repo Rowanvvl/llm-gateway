@@ -1,0 +1,13 @@
+# 本地基础设施编排（M3 Redis 限流与配额；后续 M4 缓存、M6 监控会继续往这里加服务）
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: llm-gateway-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5

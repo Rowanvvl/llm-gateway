@@ -36,6 +36,17 @@ class ModelTarget(BaseModel):
     model: str
 
 
+class ClientKeyConfig(BaseModel):
+    """网关分发给业务方/租户的虚拟 API Key 配置（M3）。"""
+
+    key: SecretStr
+    name: str = "anonymous"
+    rpm_limit: int = Field(default=60, ge=1)
+    token_quota: int = Field(default=100_000, ge=1)
+    allowed_models: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+
 class RoutingConfig(BaseModel):
     """多上游与模型路由配置。"""
 
@@ -72,6 +83,12 @@ class Settings(BaseSettings):
     cb_failure_threshold: int = 3
     cb_recovery_timeout: float = 30.0
     cb_half_open_max_calls: int = 1
+
+    # M3 访问控制、限流与 Token 配额参数
+    auth_enabled: bool = False
+    keys_config_path: Path | None = None
+    redis_url: str | None = None  # 例如 redis://127.0.0.1:6379/0；为空时自动使用内存限流器
+    quota_window_seconds: int = 86_400  # Token 配额统计窗口（默认 24 小时）
 
     host: str = "127.0.0.1"
     port: int = 8000
@@ -156,6 +173,31 @@ def _resolve_api_key(item: dict, settings: Settings) -> str:
             return settings.upstream_api_key.get_secret_value()
         return os.getenv(env_name, "")
     return str(item.get("api_key", ""))
+
+
+def load_client_keys(settings: Settings) -> list[ClientKeyConfig]:
+    """加载 M3 多租户虚拟 API Key 列表（从 keys.yaml 读取）。"""
+    config_path = settings.keys_config_path
+    if config_path is None:
+        default_yaml = PROJECT_ROOT / "keys.yaml"
+        if default_yaml.exists():
+            config_path = default_yaml
+
+    if config_path is None or not config_path.exists():
+        return []
+
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    return [
+        ClientKeyConfig(
+            key=SecretStr(str(item["key"])),
+            name=str(item.get("name", "unnamed")),
+            rpm_limit=int(item.get("rpm_limit", 60)),
+            token_quota=int(item.get("token_quota", 100_000)),
+            allowed_models=list(item.get("allowed_models") or []),
+            enabled=bool(item.get("enabled", True)),
+        )
+        for item in (raw.get("keys") or [])
+    ]
 
 
 @lru_cache

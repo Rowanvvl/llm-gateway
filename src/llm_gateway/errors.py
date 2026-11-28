@@ -26,6 +26,7 @@ class GatewayError(Exception):
         error_type: str = "gateway_error",
         code: str | None = None,
         *,
+        headers: dict[str, str] | None = None,
         retryable: bool = False,
         fallbackable: bool = False,
         counts_for_circuit_breaker: bool = False,
@@ -35,6 +36,7 @@ class GatewayError(Exception):
         self.message = message
         self.error_type = error_type
         self.code = code
+        self.headers = headers or {}
         self.retryable = retryable
         self.fallbackable = fallbackable
         self.counts_for_circuit_breaker = counts_for_circuit_breaker

@@ -1,0 +1,19 @@
+# 网关虚拟 API Key（多租户访问控制）配置示例。
+# 复制为 keys.yaml 并在 .env 中设置 GATEWAY_AUTH_ENABLED=true 即可启用鉴权与限流。
+
+keys:
+  - key: sk-gw-dev-admin
+    name: 研发团队-管理员
+    rpm_limit: 60          # 每分钟最多 60 次请求（令牌桶容量与速率）
+    token_quota: 500000    # 配额窗口内（默认 24 小时）最多消耗 50 万 Token
+    allowed_models: []     # 空列表表示允许访问所有模型
+    enabled: true
+
+  - key: sk-gw-demo-guest
+    name: 测试访客
+    rpm_limit: 5           # 每分钟最多 5 次请求，方便体验触发 429 限流
+    token_quota: 2000
+    allowed_models:
+      - default-chat
+      - Qwen/Qwen2.5-7B-Instruct
+    enabled: true
