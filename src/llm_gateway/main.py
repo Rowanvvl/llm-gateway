@@ -1,13 +1,15 @@
 """应用入口：组装 FastAPI 应用。
 
 使用工厂函数 create_app()，而不是在模块里直接创建全局 app 对象，好处是：
-1. 测试时可以传入自定义配置和模拟的上游（MockTransport），不需要真的访问网络；
+1. 测试时可以传入自定义配置、多上游 MockTransport、假时钟和假 sleep，不需要真的访问网络或等待；
 2. 导入模块时不会因为缺少 .env 配置而直接报错。
 """
 
+import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 
 import httpx
@@ -16,19 +18,25 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from llm_gateway import __version__
-from llm_gateway.config import Settings, get_settings
+from llm_gateway.config import RoutingConfig, Settings, get_settings, load_routing_config
 from llm_gateway.errors import GatewayError, openai_error_body
+from llm_gateway.router import ModelRouter
 from llm_gateway.routes import chat
-from llm_gateway.upstream import UpstreamClient
 
 logger = logging.getLogger("llm_gateway")
 
 
 def create_app(
     settings: Settings | None = None,
+    *,
+    routing: RoutingConfig | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    transports: dict[str, httpx.AsyncBaseTransport] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> FastAPI:
     settings = settings or get_settings()
+    routing_cfg = routing or load_routing_config(settings)
     logging.basicConfig(
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s | %(message)s",
@@ -36,11 +44,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # 启动时创建上游客户端，整个应用共用一个；关闭时释放连接池
-        app.state.upstream = UpstreamClient(settings, transport=transport)
-        logger.info("网关已启动，上游地址：%s", settings.upstream_base_url)
+        # 启动时创建多上游路由器，整个应用共用连接池和熔断器状态；关闭时优雅释放所有连接池
+        app.state.router = ModelRouter(
+            routing_cfg,
+            settings,
+            transports=transports,
+            default_transport=transport,
+            clock=clock,
+            sleep=sleep,
+        )
+        logger.info(
+            "网关已启动，已加载上游：%s，逻辑模型：%s",
+            list(routing_cfg.providers.keys()),
+            list(routing_cfg.models.keys()),
+        )
         yield
-        await app.state.upstream.aclose()
+        await app.state.router.aclose()
 
     app = FastAPI(title="LLM Gateway", version=__version__, lifespan=lifespan)
 
@@ -82,6 +101,10 @@ def create_app(
     @app.get("/health")
     async def health():
         return {"status": "ok", "version": __version__}
+
+    @app.get("/health/upstreams")
+    async def health_upstreams(request: Request):
+        return {"upstreams": request.app.state.router.upstream_health()}
 
     app.include_router(chat.router)
     return app

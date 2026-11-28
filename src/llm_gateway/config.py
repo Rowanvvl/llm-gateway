@@ -1,18 +1,47 @@
-"""网关配置。
+"""网关配置与多上游路由配置加载。
 
-使用 pydantic-settings：配置项自动从环境变量或 .env 文件读取，并做类型校验。
-所有环境变量都以 GATEWAY_ 开头，例如 upstream_api_key 对应 GATEWAY_UPSTREAM_API_KEY。
+- 环境变量 / .env：通过 pydantic-settings 读取全局运行参数（端口、默认上游 Key、重试与熔断参数）。
+- models.yaml（可选）：配置多个上游提供商（providers）和逻辑模型的 Fallback 链（models）。
+  如果没有提供 models.yaml，则自动用 .env 里的默认上游构造一份单上游配置，完全兼容 M1。
 """
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import SecretStr
+import yaml
+from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 项目根目录（config.py 位于 src/llm_gateway/ 下，往上两级就是根目录）。
-# 用绝对路径定位 .env，这样无论从哪个目录启动网关，都能读到配置。
+# 用绝对路径定位 .env 和 models.yaml，这样无论从哪个目录启动网关，都能读到配置。
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class ProviderConfig(BaseModel):
+    """单个上游模型服务商配置。"""
+
+    name: str
+    base_url: str
+    api_key: SecretStr
+    connect_timeout: float = 5.0
+    read_timeout: float = 120.0
+    enabled: bool = True
+
+
+class ModelTarget(BaseModel):
+    """Fallback 链上的一个候选目标：由哪个 provider 提供、对应上游的哪个模型名。"""
+
+    provider: str
+    model: str
+
+
+class RoutingConfig(BaseModel):
+    """多上游与模型路由配置。"""
+
+    providers: dict[str, ProviderConfig]
+    models: dict[str, list[ModelTarget]] = Field(default_factory=dict)
+    default_provider: str | None = None
 
 
 class Settings(BaseSettings):
@@ -23,21 +52,113 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # 上游模型服务（M1 只有一个上游，M2 会扩展成多个）
+    # 默认单上游配置（M1 兼容；也可在 models.yaml 中被环境变量引用）
     upstream_base_url: str = "https://api.siliconflow.cn/v1"
-    # SecretStr：打印或写日志时显示为 '**********'，防止 Key 意外泄露
-    upstream_api_key: SecretStr
+    upstream_api_key: SecretStr = SecretStr("")
+
+    # 可选的多上游 YAML 配置文件路径
+    models_config_path: Path | None = None
 
     # 超时（秒）
     connect_timeout: float = 5.0
     read_timeout: float = 120.0
+
+    # M2 重试参数（针对单个上游的临时故障）
+    max_retries: int = 2
+    retry_base_delay: float = 0.5
+    retry_max_delay: float = 4.0
+
+    # M2 熔断器参数（按 provider 维度统计）
+    cb_failure_threshold: int = 3
+    cb_recovery_timeout: float = 30.0
+    cb_half_open_max_calls: int = 1
 
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"
 
 
+def load_routing_config(settings: Settings) -> RoutingConfig:
+    """加载多上游路由配置；若无 models.yaml，则退回到 .env 中的单上游配置。"""
+    config_path = settings.models_config_path
+    if config_path is None:
+        default_yaml = PROJECT_ROOT / "models.yaml"
+        if default_yaml.exists():
+            config_path = default_yaml
+
+    if config_path is not None and config_path.exists():
+        return _parse_routing_yaml(config_path, settings)
+
+    # 回退到单上游配置（完全兼容 M1）
+    api_key = settings.upstream_api_key.get_secret_value()
+    if not api_key:
+        raise ValueError(
+            "未配置上游 API Key：请在 .env 中设置 GATEWAY_UPSTREAM_API_KEY，或提供 models.yaml"
+        )
+    return RoutingConfig(
+        providers={
+            "default": ProviderConfig(
+                name="default",
+                base_url=settings.upstream_base_url,
+                api_key=settings.upstream_api_key,
+                connect_timeout=settings.connect_timeout,
+                read_timeout=settings.read_timeout,
+            )
+        },
+        models={},
+        default_provider="default",
+    )
+
+
+def _parse_routing_yaml(path: Path, settings: Settings) -> RoutingConfig:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    providers: dict[str, ProviderConfig] = {}
+
+    for name, item in (raw.get("providers") or {}).items():
+        if not item.get("enabled", True):
+            continue
+        api_key = _resolve_api_key(item, settings)
+        providers[name] = ProviderConfig(
+            name=name,
+            base_url=item["base_url"],
+            api_key=SecretStr(api_key),
+            connect_timeout=float(item.get("connect_timeout", settings.connect_timeout)),
+            read_timeout=float(item.get("read_timeout", settings.read_timeout)),
+            enabled=True,
+        )
+
+    models: dict[str, list[ModelTarget]] = {}
+    for alias, spec in (raw.get("models") or {}).items():
+        targets = [
+            ModelTarget(provider=t["provider"], model=t["model"])
+            for t in (spec.get("targets") or [])
+            if t["provider"] in providers
+        ]
+        if targets:
+            models[alias] = targets
+
+    default_provider = raw.get("default_provider")
+    if default_provider not in providers:
+        default_provider = next(iter(providers), None)
+
+    return RoutingConfig(
+        providers=providers,
+        models=models,
+        default_provider=default_provider,
+    )
+
+
+def _resolve_api_key(item: dict, settings: Settings) -> str:
+    """支持在 YAML 中写 api_key_env（推荐）或直接写 api_key（如本地 Ollama）。"""
+    env_name = item.get("api_key_env")
+    if env_name:
+        if env_name == "GATEWAY_UPSTREAM_API_KEY" and settings.upstream_api_key.get_secret_value():
+            return settings.upstream_api_key.get_secret_value()
+        return os.getenv(env_name, "")
+    return str(item.get("api_key", ""))
+
+
 @lru_cache
 def get_settings() -> Settings:
     """读取配置（只读一次，之后复用同一个对象）。"""
-    return Settings()  # type: ignore[call-arg]  # 必填项从环境变量读取
+    return Settings()

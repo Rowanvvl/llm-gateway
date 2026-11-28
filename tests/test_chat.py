@@ -45,6 +45,7 @@ def make_client(handler) -> TestClient:
     settings = Settings(
         upstream_api_key=UPSTREAM_KEY,
         upstream_base_url=UPSTREAM_URL,
+        max_retries=0,  # M1 单上游基础测试不需要重试等待
         _env_file=None,  # 测试不读取本地的 .env
     )
     app = create_app(settings=settings, transport=httpx.MockTransport(handler))
