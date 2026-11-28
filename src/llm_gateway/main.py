@@ -100,6 +100,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.settings = settings
         app.state.router = ModelRouter(
             routing_cfg,
             settings,

@@ -237,9 +237,9 @@ async def chat_completions(
                 headers=_dispatch_headers(result, decision, quota, lookup, route_decision),
             )
 
-        # 开启计费或可观测性时，尝试请上游在最后一个 SSE 包中附带真实 usage
+        # 按配置决定是否请上游在最后一个 SSE 包中附带真实 usage
         stream_payload = payload
-        if "stream_options" not in payload:
+        if request.app.state.settings.inject_stream_usage and "stream_options" not in payload:
             stream_payload = {**payload, "stream_options": {"include_usage": True}}
 
         result = await model_router.open_chat_stream(stream_payload)

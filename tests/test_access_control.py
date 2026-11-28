@@ -233,3 +233,52 @@ def test_stream_records_reported_usage_tokens():
         usage = client.get("/v1/me/usage", headers=headers).json()
         assert usage["token_quota"]["used"] == 35
         assert usage["token_quota"]["remaining"] == 65
+
+
+def test_redis_rate_limiter_lua_and_fail_open():
+    """验证 RedisRateLimiter 正常调用 Lua 脚本与 Redis 断连时的 Fail-Open 降级放行。"""
+    import asyncio
+
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from llm_gateway.rate_limit import RedisRateLimiter
+
+    limiter = RedisRateLimiter("redis://127.0.0.1:6379/0", quota_window_seconds=3600)
+
+    async def fake_bucket_ok(*, keys, args):
+        assert keys == ["llm_gw:rl:k1"]
+        return [1, 9, "0"]
+
+    async def fake_bucket_denied(*, keys, args):
+        return [0, 0, "12.5"]
+
+    async def fake_bucket_error(*, keys, args):
+        raise RedisConnectionError("redis down")
+
+    async def fake_quota_add(*, keys, args):
+        assert keys == ["llm_gw:quota:k1"]
+        assert args == [42, 3600]
+        return 42
+
+    async def run_checks() -> None:
+        limiter._bucket_script = fake_bucket_ok
+        d1 = await limiter.consume_request("k1", rpm_limit=10)
+        assert d1.allowed is True
+        assert d1.remaining == 9
+
+        limiter._bucket_script = fake_bucket_denied
+        d2 = await limiter.consume_request("k1", rpm_limit=10)
+        assert d2.allowed is False
+        assert d2.reset_after_seconds == 12.5
+
+        # Redis 故障时必须 Fail-Open 放行，不能拖垮网关
+        limiter._bucket_script = fake_bucket_error
+        d3 = await limiter.consume_request("k1", rpm_limit=10)
+        assert d3.allowed is True
+
+        limiter._quota_script = fake_quota_add
+        q = await limiter.record_tokens("k1", tokens=42, token_quota=100)
+        assert q.used == 42
+        assert q.remaining == 58
+
+    asyncio.run(run_checks())

@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     # 超时（秒）
     connect_timeout: float = 5.0
     read_timeout: float = 120.0
+    # 是否自动给流式请求附加 stream_options.include_usage（兼容旧版上游时可设为 False）
+    inject_stream_usage: bool = True
 
     # M2 重试参数（针对单个上游的临时故障）
     max_retries: int = 2
