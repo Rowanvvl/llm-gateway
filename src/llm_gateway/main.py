@@ -11,11 +11,12 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from llm_gateway import __version__
 from llm_gateway.auth import KeyAuthenticator
@@ -37,8 +38,11 @@ from llm_gateway.errors import GatewayError, openai_error_body
 from llm_gateway.observability import GatewayMetrics
 from llm_gateway.rate_limit import InMemoryRateLimiter, RateLimiter, RedisRateLimiter
 from llm_gateway.router import ModelRouter
-from llm_gateway.routes import chat
+from llm_gateway.routes import admin, chat
 from llm_gateway.smart_router import RouteTier, SmartRouter
+from llm_gateway.storage import GatewayStore
+
+UI_INDEX_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
 logger = logging.getLogger("llm_gateway")
 
@@ -84,6 +88,7 @@ def create_app(
     embedder: Embedder | None = None,
     smart_router: SmartRouter | None = None,
     metrics: GatewayMetrics | None = None,
+    store: GatewayStore | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -101,15 +106,40 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings
+        # 测试中注入了内存 routing/transport 时默认用 :memory: SQLite，避免污染磁盘数据库
+        is_isolated_test = routing is not None or transport is not None or transports is not None
+        gw_store = store or GatewayStore(":memory:" if is_isolated_test else settings.db_path)
+        gw_store.seed_from_config(routing_cfg, keys)
+        app.state.store = gw_store
+
+        # 非测试模式下，优先从 SQLite 恢复通过 /admin/* 热更新过的配置
+        effective_routing = routing_cfg
+        effective_keys = keys
+        if not is_isolated_test:
+            db_providers = {p.name: p for p in gw_store.list_providers() if p.enabled}
+            if db_providers:
+                effective_routing = RoutingConfig(
+                    providers=db_providers,
+                    models=gw_store.list_model_routes(),
+                    default_provider=(
+                        routing_cfg.default_provider
+                        if routing_cfg.default_provider in db_providers
+                        else next(iter(db_providers), None)
+                    ),
+                )
+            db_keys = gw_store.list_keys()
+            if db_keys:
+                effective_keys = db_keys
+
         app.state.router = ModelRouter(
-            routing_cfg,
+            effective_routing,
             settings,
             transports=transports,
             default_transport=transport,
             clock=clock,
             sleep=sleep,
         )
-        app.state.authenticator = KeyAuthenticator(keys, enabled=settings.auth_enabled)
+        app.state.authenticator = KeyAuthenticator(effective_keys, enabled=settings.auth_enabled)
 
         if rate_limiter is not None:
             limiter: RateLimiter = rate_limiter
@@ -154,6 +184,7 @@ def create_app(
         await app.state.router.aclose()
         await app.state.rate_limiter.aclose()
         await app.state.cache.aclose()
+        app.state.store.close()
 
     app = FastAPI(title="LLM Gateway", version=__version__, lifespan=lifespan)
 
@@ -218,5 +249,10 @@ def create_app(
         body, content_type = request.app.state.metrics.render_prometheus()
         return Response(content=body, media_type=content_type)
 
+    @app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+    async def console_ui():
+        return HTMLResponse(UI_INDEX_PATH.read_text(encoding="utf-8"))
+
     app.include_router(chat.router)
+    app.include_router(admin.router)
     return app

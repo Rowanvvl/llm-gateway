@@ -75,11 +75,13 @@ uv run python scripts/demo_client.py
 uv run python benchmarks/run_benchmark.py
 ```
 
-### 常用观测端点
+### 常用观测与管理端点
 
 | 端点 | 用途 |
 | :--- | :--- |
-| `GET /docs` | Swagger 交互式接口文档 |
+| `GET /ui` | 内置可视化管理控制台（零前端构建，直接调用 `/admin/*`） |
+| `GET /docs` | Swagger 交互式接口文档（含数据面 `/v1/*` 与控制面 `/admin/*`） |
+| `GET /admin/overview` | 管理员总览（需请求头 `X-Admin-Token`，支持动态管渠道/Key/路由/清缓存/看审计日志） |
 | `GET /health/upstreams` | 各上游连接地址与熔断器状态（`closed / open / half_open`） |
 | `GET /health/cache` | 缓存命中率、L1/L2 命中次数与节省的 Token |
 | `GET /health/routing` | 智能路由各档位分流次数与占比 |

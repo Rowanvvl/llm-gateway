@@ -265,6 +265,12 @@ class ResponseCache:
             "saved_tokens": self._saved_tokens,
         }
 
+    def clear(self) -> int:
+        """清空所有缓存条目，返回清除的条目数。"""
+        count = len(self._entries)
+        self._entries.clear()
+        return count
+
     async def aclose(self) -> None:
         await self._embedder.aclose()
 

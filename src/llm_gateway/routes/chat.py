@@ -25,6 +25,7 @@ from llm_gateway.rate_limit import (
 from llm_gateway.router import DispatchResult, ModelRouter
 from llm_gateway.schemas import ChatCompletionRequest
 from llm_gateway.smart_router import RouteDecision, SmartRouter, route_headers
+from llm_gateway.storage import GatewayStore
 
 logger = logging.getLogger("llm_gateway.chat")
 
@@ -55,12 +56,17 @@ def get_metrics(request: Request) -> GatewayMetrics:
     return request.app.state.metrics
 
 
+def get_store(request: Request) -> GatewayStore:
+    return request.app.state.store
+
+
 Router = Annotated[ModelRouter, Depends(get_router)]
 Authenticator = Annotated[KeyAuthenticator, Depends(get_authenticator)]
 Limiter = Annotated[RateLimiter, Depends(get_rate_limiter)]
 Cache = Annotated[ResponseCache, Depends(get_cache)]
 Smart = Annotated[SmartRouter, Depends(get_smart_router)]
 Metrics = Annotated[GatewayMetrics, Depends(get_metrics)]
+Store = Annotated[GatewayStore, Depends(get_store)]
 
 
 def get_current_client(
@@ -148,6 +154,7 @@ async def chat_completions(
     cache: Cache,
     smart_router: Smart,
     metrics: Metrics,
+    store: Store,
     client: CurrentClient,
 ):
     started = time.perf_counter()
@@ -200,6 +207,22 @@ async def chat_completions(
                 duration_seconds=elapsed,
                 ttft_seconds=elapsed if body.stream else None,
             )
+            store.record_log(
+                request_id=request.state.request_id,
+                key_id=client.key_id if client else "",
+                key_name=client.name if client else "anonymous",
+                provider="cache",
+                model=effective_model,
+                stream=body.stream,
+                status_code=200,
+                cache_status=lookup.status,
+                route_tier=route_decision.tier.value if route_decision else "",
+                fallback_used=False,
+                latency_ms=elapsed * 1000,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_usd=0.0,
+            )
             if not body.stream:
                 return JSONResponse(lookup.response, headers=hit_headers)
             return StreamingResponse(
@@ -221,6 +244,7 @@ async def chat_completions(
                 quota = await rate_limiter.record_tokens(
                     client.key_id, total_toks, client.token_quota
                 )
+            elapsed = time.perf_counter() - started
             metrics.record_completion(
                 provider=result.provider,
                 model=result.model,
@@ -228,9 +252,25 @@ async def chat_completions(
                 cache_status=lookup.status,
                 fallback=result.fallback_used,
                 stream=False,
-                duration_seconds=time.perf_counter() - started,
+                duration_seconds=elapsed,
                 prompt_tokens=prompt_toks,
                 completion_tokens=comp_toks,
+            )
+            store.record_log(
+                request_id=request.state.request_id,
+                key_id=client.key_id if client else "",
+                key_name=client.name if client else "anonymous",
+                provider=result.provider,
+                model=result.model,
+                stream=False,
+                status_code=200,
+                cache_status=lookup.status,
+                route_tier=route_decision.tier.value if route_decision else "",
+                fallback_used=result.fallback_used,
+                latency_ms=elapsed * 1000,
+                prompt_tokens=prompt_toks,
+                completion_tokens=comp_toks,
+                cost_usd=metrics.estimate_cost(result.model, prompt_toks, comp_toks),
             )
             return JSONResponse(
                 result.value,
@@ -260,6 +300,8 @@ async def chat_completions(
                 cache_status=lookup.status,
                 request_id=request.state.request_id,
                 metrics=metrics,
+                store=store,
+                route_tier=route_decision.tier.value if route_decision else "",
                 client=client,
                 rate_limiter=rate_limiter,
                 cache=cache,
@@ -399,6 +441,8 @@ async def _relay_sse(
     cache_status: str,
     request_id: str,
     metrics: GatewayMetrics,
+    store: GatewayStore,
+    route_tier: str = "",
     client: ClientIdentity | None = None,
     rate_limiter: RateLimiter | None = None,
     cache: ResponseCache | None = None,
@@ -480,6 +524,22 @@ async def _relay_sse(
             ttft_seconds=ttft_sec,
             prompt_tokens=p_toks,
             completion_tokens=c_toks,
+        )
+        store.record_log(
+            request_id=request_id,
+            key_id=client.key_id if client else "",
+            key_name=client.name if client else "anonymous",
+            provider=provider,
+            model=model,
+            stream=True,
+            status_code=200 if stream_ok else 502,
+            cache_status=cache_status,
+            route_tier=route_tier,
+            fallback_used=fallback,
+            latency_ms=total_sec * 1000,
+            prompt_tokens=p_toks,
+            completion_tokens=c_toks,
+            cost_usd=metrics.estimate_cost(model, p_toks, c_toks),
         )
         logger.info(
             "流式请求结束 provider=%s model=%s 首包延迟=%.0fms 总耗时=%.0fms request_id=%s",

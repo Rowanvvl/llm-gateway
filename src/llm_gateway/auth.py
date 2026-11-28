@@ -33,6 +33,11 @@ class KeyAuthenticator:
     def __init__(self, keys: list[ClientKeyConfig], *, enabled: bool = False) -> None:
         self.enabled = enabled
         self._entries: list[tuple[str, ClientIdentity]] = []
+        self.reload_keys(keys)
+
+    def reload_keys(self, keys: list[ClientKeyConfig]) -> None:
+        """热更新内存中的虚拟 Key 列表（无需重启网关）。"""
+        entries: list[tuple[str, ClientIdentity]] = []
         for cfg in keys:
             if not cfg.enabled:
                 continue
@@ -46,7 +51,8 @@ class KeyAuthenticator:
                 token_quota=cfg.token_quota,
                 allowed_models=frozenset(cfg.allowed_models),
             )
-            self._entries.append((raw, identity))
+            entries.append((raw, identity))
+        self._entries = entries
 
     def authenticate(self, authorization: str | None) -> ClientIdentity | None:
         """校验 Authorization: Bearer <key> 请求头。

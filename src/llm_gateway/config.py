@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     smart_route_simple_threshold: float = 0.35
     smart_route_complex_threshold: float = 0.65
 
+    # 控制面管理接口与 SQLite 持久化配置
+    admin_token: SecretStr = SecretStr("dev-admin-token")
+    db_path: str = str(PROJECT_ROOT / "data" / "gateway.db")
+
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"

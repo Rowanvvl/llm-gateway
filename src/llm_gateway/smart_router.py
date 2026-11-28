@@ -197,6 +197,21 @@ class SmartRouter:
             reasons=assessment.reasons,
         )
 
+    def update_config(
+        self,
+        *,
+        tier_models: dict[RouteTier, str] | None = None,
+        simple_threshold: float | None = None,
+        complex_threshold: float | None = None,
+    ) -> None:
+        """热更新智能路由的档位模型映射与阈值。"""
+        if tier_models is not None:
+            self._tier_models.update(tier_models)
+        if simple_threshold is not None:
+            self._simple_threshold = simple_threshold
+        if complex_threshold is not None:
+            self._complex_threshold = complex_threshold
+
     def stats(self) -> dict[str, Any]:
         """导出各档位分流统计与便宜模型占比，用于 /health/routing 观测。"""
         total = sum(self._counts.values())

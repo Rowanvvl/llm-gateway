@@ -55,6 +55,10 @@ class ModelRouter:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._routing = routing
+        self._settings = settings
+        self._transports = transports or {}
+        self._default_transport = default_transport
+        self._clock = clock
         self._retry_policy = RetryPolicy(
             max_retries=settings.max_retries,
             base_delay=settings.retry_base_delay,
@@ -65,7 +69,7 @@ class ModelRouter:
         self._clients: dict[str, ProviderClient] = {}
         self._breakers: dict[str, CircuitBreaker] = {}
         for name, cfg in routing.providers.items():
-            transport = (transports or {}).get(name, default_transport)
+            transport = self._transports.get(name, default_transport)
             self._clients[name] = ProviderClient(cfg, transport=transport)
             self._breakers[name] = CircuitBreaker(
                 name,
@@ -208,6 +212,57 @@ class ModelRouter:
                 "circuit_breaker": self._breakers[name].snapshot(),
             }
             for name, client in self._clients.items()
+        }
+
+    async def upsert_provider(self, cfg: Any) -> None:
+        """热更新或新增一个上游客户端（无需重启网关）。"""
+        old = self._clients.get(cfg.name)
+        transport = self._transports.get(cfg.name, self._default_transport)
+        self._clients[cfg.name] = ProviderClient(cfg, transport=transport)
+        self._routing.providers[cfg.name] = cfg
+        if cfg.name not in self._breakers:
+            self._breakers[cfg.name] = CircuitBreaker(
+                cfg.name,
+                failure_threshold=self._settings.cb_failure_threshold,
+                recovery_timeout=self._settings.cb_recovery_timeout,
+                half_open_max_calls=self._settings.cb_half_open_max_calls,
+                clock=self._clock,
+            )
+        if not self._routing.default_provider:
+            self._routing.default_provider = cfg.name
+        if old is not None:
+            await old.aclose()
+
+    async def remove_provider(self, name: str) -> bool:
+        """热下线一个上游客户端。"""
+        client = self._clients.pop(name, None)
+        self._breakers.pop(name, None)
+        self._routing.providers.pop(name, None)
+        if self._routing.default_provider == name:
+            self._routing.default_provider = next(iter(self._clients), None)
+        if client is not None:
+            await client.aclose()
+            return True
+        return False
+
+    def reset_breaker(self, name: str) -> bool:
+        """手动复位指定上游的熔断器。"""
+        breaker = self._breakers.get(name)
+        if breaker is None:
+            return False
+        breaker.record_success()
+        return True
+
+    def set_model_route(self, alias: str, targets: list[ModelTarget]) -> None:
+        self._routing.models[alias] = list(targets)
+
+    def delete_model_route(self, alias: str) -> bool:
+        return self._routing.models.pop(alias, None) is not None
+
+    def list_model_routes(self) -> dict[str, list[dict[str, str]]]:
+        return {
+            alias: [{"provider": t.provider, "model": t.model} for t in targets]
+            for alias, targets in self._routing.models.items()
         }
 
     async def aclose(self) -> None:

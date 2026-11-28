@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LLM Gateway 控制台</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8;
+      --green: #22c55e; --red: #ef4444; --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 16px 28px; background: var(--card); border-bottom: 1px solid var(--border); }
+    header h1 { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .token-bar { display: flex; gap: 8px; align-items: center; }
+    input, select, textarea { background: #0f172a; border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 13px; }
+    button { background: var(--accent); color: #0f172a; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button:hover { opacity: 0.9; }
+    button.danger { background: var(--red); color: #fff; }
+    button.secondary { background: var(--border); color: var(--text); }
+    nav { display: flex; gap: 8px; padding: 14px 28px 0; border-bottom: 1px solid var(--border); }
+    nav button { background: transparent; color: var(--muted); border-radius: 6px 6px 0 0; padding: 10px 16px; border-bottom: 2px solid transparent; }
+    nav button.active { color: var(--accent); border-bottom-color: var(--accent); }
+    main { max-width: 1180px; margin: 22px auto; padding: 0 24px 48px; }
+    .tab { display: none; }
+    .tab.active { display: block; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+    .metric-label { font-size: 12px; color: var(--muted); }
+    .metric-val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .badge.ok { background: rgba(34,197,94,.2); color: var(--green); }
+    .badge.warn { background: rgba(245,158,11,.2); color: var(--amber); }
+    .badge.err { background: rgba(239,68,68,.2); color: var(--red); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    pre { background: #0b1120; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; white-space: pre-wrap; margin-top: 12px; }
+    .toast { position: fixed; right: 20px; bottom: 20px; background: var(--card); border: 1px solid var(--accent); padding: 10px 16px; border-radius: 8px; font-size: 13px; display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>⚡ LLM Gateway 控制台</h1>
+    <div class="token-bar">
+      <input id="adminToken" type="password" value="dev-admin-token" placeholder="X-Admin-Token" style="width:200px" />
+      <button onclick="refreshAll()">连接 / 刷新</button>
+    </div>
+  </header>
+
+  <nav>
+    <button class="active" onclick="switchTab('overview', this)">总览与监控</button>
+    <button onclick="switchTab('keys', this)">虚拟 Key 管理</button>
+    <button onclick="switchTab('providers', this)">上游与路由</button>
+    <button onclick="switchTab('playground', this)">在线测试台</button>
+    <button onclick="switchTab('logs', this)">审计日志</button>
+  </nav>
+
+  <main>
+    <!-- 1. 总览 -->
+    <section id="tab-overview" class="tab active">
+      <div class="grid">
+        <div class="card"><div class="metric-label">累计请求数</div><div class="metric-val" id="m-reqs">-</div></div>
+        <div class="card"><div class="metric-label">累计估算成本 (USD)</div><div class="metric-val" id="m-cost">-</div></div>
+        <div class="card"><div class="metric-label">缓存命中率</div><div class="metric-val" id="m-hit">-</div></div>
+        <div class="card"><div class="metric-label">缓存节省 Tokens</div><div class="metric-val" id="m-saved">-</div></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h3>上游熔断器状态</h3>
+          <button class="secondary" onclick="clearCache()">一键清空缓存</button>
+        </div>
+        <table>
+          <thead><tr><th>上游名称</th><th>地址</th><th>熔断状态</th><th>连续失败</th><th>操作</th></tr></thead>
+          <tbody id="tb-upstreams"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. 虚拟 Key 管理 -->
+    <section id="tab-keys" class="tab">
+      <div class="card">
+        <h3>签发新虚拟 API Key（零重启即时生效）</h3>
+        <div class="row">
+          <input id="k-name" placeholder="租户名称（如：产品部）" />
+          <input id="k-rpm" type="number" value="60" placeholder="RPM限制" style="width:110px" />
+          <input id="k-quota" type="number" value="100000" placeholder="Token配额" style="width:130px" />
+          <input id="k-models" placeholder="模型白名单（逗号分隔，留空不限）" style="width:260px" />
+          <button onclick="createKey()">生成 Key</button>
+        </div>
+        <pre id="new-key-box" style="display:none"></pre>
+      </div>
+
+      <div class="card">
+        <h3>已签发 Key 列表</h3>
+        <table>
+          <thead><tr><th>Key ID</th><th>预览</th><th>名称</th><th>RPM</th><th>Token配额</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="tb-keys"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. 上游与智能路由 -->
+    <section id="tab-providers" class="tab">
+      <div class="card">
+        <h3>动态添加 / 更新上游（如 DeepSeek、本机 Ollama）</h3>
+        <div class="row">
+          <input id="p-name" placeholder="名称（如 ollama）" />
+          <input id="p-url" placeholder="Base URL（如 http://127.0.0.1:11434/v1）" style="width:280px" />
+          <input id="p-key" type="password" placeholder="API Key" />
+          <button onclick="upsertProvider()">保存并热加载</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>智能路由（model="auto"）三档模型配置</h3>
+        <div class="row">
+          <input id="r-simple" placeholder="simple 模型" style="width:240px" />
+          <input id="r-medium" placeholder="medium 模型" style="width:240px" />
+          <input id="r-complex" placeholder="complex 模型" style="width:240px" />
+          <button onclick="updateRouting()">更新路由</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 在线测试台 -->
+    <section id="tab-playground" class="tab">
+      <div class="card">
+        <h3>在线对话测试（直接调用网关 /v1/chat/completions）</h3>
+        <div class="row">
+          <input id="pg-model" value="auto" placeholder="模型名（支持 auto）" style="width:220px" />
+          <input id="pg-key" placeholder="虚拟 Key（开启鉴权时填写）" style="width:240px" />
+        </div>
+        <div class="row" style="margin-top:12px">
+          <textarea id="pg-prompt" rows="3" style="width:100%" placeholder="输入问题，例如：用一句话解释什么是熔断器"></textarea>
+        </div>
+        <div class="row">
+          <button onclick="sendPlayground()">发送请求</button>
+        </div>
+        <pre id="pg-result">等待发送请求...</pre>
+      </div>
+    </section>
+
+    <!-- 5. 审计日志 -->
+    <section id="tab-logs" class="tab">
+      <div class="card">
+        <h3>最近调用审计日志（SQLite 持久化）</h3>
+        <table>
+          <thead><tr><th>时间</th><th>租户</th><th>上游</th><th>模型</th><th>档位</th><th>缓存</th><th>状态</th><th>耗时(ms)</th><th>Tokens</th><th>成本($)</th></tr></thead>
+          <tbody id="tb-logs"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg; el.style.display = 'block';
+      setTimeout(() => el.style.display = 'none', 2800);
+    }
+    function adminHeaders() {
+      return { 'X-Admin-Token': document.getElementById('adminToken').value, 'Content-Type': 'application/json' };
+    }
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-' + id).classList.add('active');
+      btn.classList.add('active');
+      refreshAll();
+    }
+    async function api(path, opts = {}) {
+      const resp = await fetch(path, { ...opts, headers: { ...adminHeaders(), ...(opts.headers || {}) } });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || resp.statusText);
+      return data;
+    }
+    async function refreshAll() {
+      try {
+        const ov = await api('/admin/overview');
+        document.getElementById('m-reqs').textContent = ov.cost.total_requests;
+        document.getElementById('m-cost').textContent = '$' + ov.cost.total_cost_usd.toFixed(6);
+        document.getElementById('m-hit').textContent = (ov.cache.hit_rate * 100).toFixed(1) + '%';
+        document.getElementById('m-saved').textContent = ov.cache.saved_tokens;
+
+        const upRows = Object.entries(ov.upstreams).map(([name, info]) => {
+          const st = info.circuit_breaker.state;
+          const cls = st === 'closed' ? 'ok' : (st === 'open' ? 'err' : 'warn');
+          return `<tr><td>${name}</td><td>${info.base_url}</td><td><span class="badge ${cls}">${st}</span></td>
+            <td>${info.circuit_breaker.consecutive_failures}/${info.circuit_breaker.failure_threshold}</td>
+            <td><button class="secondary" onclick="resetBreaker('${name}')">复位熔断</button></td></tr>`;
+        }).join('');
+        document.getElementById('tb-upstreams').innerHTML = upRows || '<tr><td colspan="5">暂无上游</td></tr>';
+
+        document.getElementById('r-simple').value = ov.routing.tier_models.simple || '';
+        document.getElementById('r-medium').value = ov.routing.tier_models.medium || '';
+        document.getElementById('r-complex').value = ov.routing.tier_models.complex || '';
+
+        const keysData = await api('/admin/keys');
+        document.getElementById('tb-keys').innerHTML = keysData.keys.map(k => `<tr>
+          <td>${k.key_id}</td><td><code>${k.key_preview}</code></td><td>${k.name}</td>
+          <td>${k.rpm_limit}</td><td>${k.token_quota}</td>
+          <td><span class="badge ${k.enabled ? 'ok' : 'err'}">${k.enabled ? '启用' : '禁用'}</span></td>
+          <td>
+            <button class="secondary" onclick="toggleKey('${k.key_id}', ${!k.enabled})">${k.enabled ? '禁用' : '启用'}</button>
+            <button class="danger" onclick="deleteKey('${k.key_id}')">删除</button>
+          </td></tr>`).join('') || '<tr><td colspan="7">暂无 Key</td></tr>';
+
+        const logsData = await api('/admin/logs?limit=30');
+        document.getElementById('tb-logs').innerHTML = logsData.logs.map(l => `<tr>
+          <td>${new Date(l.timestamp * 1000).toLocaleTimeString()}</td>
+          <td>${l.key_name}</td><td>${l.provider}</td><td>${l.model}</td>
+          <td>${l.route_tier || '-'}</td><td>${l.cache_status}</td>
+          <td><span class="badge ${l.status_code === 200 ? 'ok' : 'err'}">${l.status_code}</span></td>
+          <td>${l.latency_ms}</td><td>${l.prompt_tokens + l.completion_tokens}</td><td>${l.cost_usd}</td></tr>`).join('')
+          || '<tr><td colspan="10">暂无调用记录</td></tr>';
+      } catch (e) { toast('错误：' + e.message); }
+    }
+    async function resetBreaker(name) {
+      await api(`/admin/providers/${name}/reset-breaker`, { method: 'POST' });
+      toast(`已复位 ${name} 熔断器`); refreshAll();
+    }
+    async function clearCache() {
+      const r = await api('/admin/cache/clear', { method: 'POST' });
+      toast(`已清空 ${r.cleared_entries} 条缓存`); refreshAll();
+    }
+    async function createKey() {
+      const models = document.getElementById('k-models').value.split(',').map(s => s.trim()).filter(Boolean);
+      const r = await api('/admin/keys', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('k-name').value || '新租户',
+          rpm_limit: Number(document.getElementById('k-rpm').value) || 60,
+          token_quota: Number(document.getElementById('k-quota').value) || 100000,
+          allowed_models: models,
+        })
+      });
+      const box = document.getElementById('new-key-box');
+      box.style.display = 'block';
+      box.textContent = `签发成功（请立即复制保存，之后不再展示完整明文）：\n${r.api_key}`;
+      refreshAll();
+    }
+    async function toggleKey(id, enabled) {
+      await api(`/admin/keys/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+      toast('已更新 Key 状态'); refreshAll();
+    }
+    async function deleteKey(id) {
+      await api(`/admin/keys/${id}`, { method: 'DELETE' });
+      toast('已删除 Key'); refreshAll();
+    }
+    async function upsertProvider() {
+      await api('/admin/providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('p-name').value,
+          base_url: document.getElementById('p-url').value,
+          api_key: document.getElementById('p-key').value,
+        })
+      });
+      toast('上游已热加载生效'); refreshAll();
+    }
+    async function updateRouting() {
+      await api('/admin/routing', {
+        method: 'PUT',
+        body: JSON.stringify({
+          simple_model: document.getElementById('r-simple').value,
+          medium_model: document.getElementById('r-medium').value,
+          complex_model: document.getElementById('r-complex').value,
+        })
+      });
+      toast('智能路由已热更新'); refreshAll();
+    }
+    async function sendPlayground() {
+      const out = document.getElementById('pg-result');
+      out.textContent = '请求中...';
+      const hdrs = { 'Content-Type': 'application/json' };
+      const k = document.getElementById('pg-key').value.trim();
+      if (k) hdrs['Authorization'] = 'Bearer ' + k;
+      const t0 = performance.now();
+      const resp = await fetch('/v1/chat/completions', {
+        method: 'POST', headers: hdrs,
+        body: JSON.stringify({
+          model: document.getElementById('pg-model').value || 'auto',
+          messages: [{ role: 'user', content: document.getElementById('pg-prompt').value || '你好' }]
+        })
+      });
+      const data = await resp.json();
+      const ms = (performance.now() - t0).toFixed(0);
+      const meta = `HTTP ${resp.status} | ${ms}ms | provider=${resp.headers.get('x-gateway-provider')} | model=${resp.headers.get('x-gateway-model')} | tier=${resp.headers.get('x-gateway-route-tier') || '-'} | cache=${resp.headers.get('x-gateway-cache') || '-'}`;
+      const content = data?.choices?.[0]?.message?.content || JSON.stringify(data, null, 2);
+      out.textContent = meta + '\n\n' + content;
+      refreshAll();
+    }
+    refreshAll();
+  </script>
+</body>
+</html>
