@@ -4,7 +4,7 @@ import httpx
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
-from llm_gateway.config import ClientKeyConfig, Settings
+from llm_gateway.config import ClientKeyConfig, ProviderConfig, RoutingConfig, Settings
 from llm_gateway.main import create_app
 
 
@@ -60,9 +60,21 @@ def _make_client(
         quota_window_seconds=quota_window_seconds,
         _env_file=None,
     )
+    routing = RoutingConfig(
+        providers={
+            "default": ProviderConfig(
+                name="default",
+                base_url="https://upstream.test/v1",
+                api_key=SecretStr("sk-upstream"),
+            )
+        },
+        models={},
+        default_provider="default",
+    )
     default_handler = handler or (lambda req: httpx.Response(200, json=_completion_with_usage(50)))
     app = create_app(
         settings=settings,
+        routing=routing,
         client_keys=keys,
         transport=httpx.MockTransport(default_handler),
         clock=clock or FakeClock(),
@@ -198,9 +210,7 @@ def test_stream_records_reported_usage_tokens():
         b'{"prompt_tokens":10,"completion_tokens":25,"total_tokens":35}}\n\n'
     )
     sse = (
-        b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
-        + usage_chunk
-        + b"data: [DONE]\n\n"
+        b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n' + usage_chunk + b"data: [DONE]\n\n"
     )
     keys = [
         ClientKeyConfig(key=SecretStr("sk-stream"), name="streamer", rpm_limit=60, token_quota=100)

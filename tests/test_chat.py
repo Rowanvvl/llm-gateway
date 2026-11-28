@@ -7,8 +7,9 @@ import json
 
 import httpx
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from llm_gateway.config import Settings
+from llm_gateway.config import ProviderConfig, RoutingConfig, Settings
 from llm_gateway.main import create_app
 
 UPSTREAM_KEY = "sk-upstream-test"
@@ -48,7 +49,18 @@ def make_client(handler) -> TestClient:
         max_retries=0,  # M1 单上游基础测试不需要重试等待
         _env_file=None,  # 测试不读取本地的 .env
     )
-    app = create_app(settings=settings, transport=httpx.MockTransport(handler))
+    routing = RoutingConfig(
+        providers={
+            "default": ProviderConfig(
+                name="default",
+                base_url=UPSTREAM_URL,
+                api_key=SecretStr(UPSTREAM_KEY),
+            )
+        },
+        models={},
+        default_provider="default",
+    )
+    app = create_app(settings=settings, routing=routing, transport=httpx.MockTransport(handler))
     return TestClient(app)
 
 

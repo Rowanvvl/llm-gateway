@@ -1,7 +1,7 @@
 """应用入口：组装 FastAPI 应用。
 
 使用工厂函数 create_app()，而不是在模块里直接创建全局 app 对象，好处是：
-1. 测试时可以传入自定义配置、多上游 MockTransport、假时钟、内存限流器和假 sleep；
+1. 测试时可以传入自定义配置、多上游 MockTransport、假时钟、缓存和内存限流器；
 2. 导入模块时不会因为缺少 .env 配置而直接报错。
 """
 
@@ -19,6 +19,12 @@ from fastapi.responses import JSONResponse
 
 from llm_gateway import __version__
 from llm_gateway.auth import KeyAuthenticator
+from llm_gateway.cache import (
+    Embedder,
+    HashNGramEmbedder,
+    OpenAICompatibleEmbedder,
+    ResponseCache,
+)
 from llm_gateway.config import (
     ClientKeyConfig,
     RoutingConfig,
@@ -35,12 +41,45 @@ from llm_gateway.routes import chat
 logger = logging.getLogger("llm_gateway")
 
 
+def _build_cache(
+    settings: Settings,
+    routing: RoutingConfig,
+    *,
+    embedder: Embedder | None,
+    clock: Callable[[], float],
+) -> ResponseCache:
+    chosen_embedder = embedder
+    if chosen_embedder is None:
+        if settings.cache_embedding_model and routing.default_provider in routing.providers:
+            provider = routing.providers[routing.default_provider]
+            chosen_embedder = OpenAICompatibleEmbedder(
+                base_url=provider.base_url,
+                api_key=provider.api_key.get_secret_value(),
+                model=settings.cache_embedding_model,
+            )
+        else:
+            chosen_embedder = HashNGramEmbedder()
+
+    return ResponseCache(
+        enabled=settings.cache_enabled,
+        semantic_enabled=settings.cache_semantic_enabled,
+        similarity_threshold=settings.cache_similarity_threshold,
+        ttl_seconds=settings.cache_ttl_seconds,
+        max_entries=settings.cache_max_entries,
+        max_temperature=settings.cache_max_temperature,
+        embedder=chosen_embedder,
+        clock=clock,
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     routing: RoutingConfig | None = None,
     client_keys: list[ClientKeyConfig] | None = None,
     rate_limiter: RateLimiter | None = None,
+    cache: ResponseCache | None = None,
+    embedder: Embedder | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -81,16 +120,24 @@ def create_app(
             )
         app.state.rate_limiter = limiter
 
+        app.state.cache = cache or _build_cache(
+            settings,
+            routing_cfg,
+            embedder=embedder,
+            clock=clock,
+        )
+
         logger.info(
-            "网关已启动，上游=%s 逻辑模型=%s 鉴权=%s 限流后端=%s",
+            "网关已启动，上游=%s 鉴权=%s 限流=%s 缓存=%s",
             list(routing_cfg.providers.keys()),
-            list(routing_cfg.models.keys()),
             settings.auth_enabled,
             type(limiter).__name__,
+            app.state.cache.enabled,
         )
         yield
         await app.state.router.aclose()
         await app.state.rate_limiter.aclose()
+        await app.state.cache.aclose()
 
     app = FastAPI(title="LLM Gateway", version=__version__, lifespan=lifespan)
 
@@ -137,6 +184,10 @@ def create_app(
     @app.get("/health/upstreams")
     async def health_upstreams(request: Request):
         return {"upstreams": request.app.state.router.upstream_health()}
+
+    @app.get("/health/cache")
+    async def health_cache(request: Request):
+        return {"cache": request.app.state.cache.stats()}
 
     app.include_router(chat.router)
     return app

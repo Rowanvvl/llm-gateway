@@ -90,6 +90,16 @@ class Settings(BaseSettings):
     redis_url: str | None = None  # 例如 redis://127.0.0.1:6379/0；为空时自动使用内存限流器
     quota_window_seconds: int = 86_400  # Token 配额统计窗口（默认 24 小时）
 
+    # M4 缓存参数（L1 精确缓存 + L2 语义缓存）
+    cache_enabled: bool = False
+    cache_semantic_enabled: bool = True
+    cache_similarity_threshold: float = 0.90
+    cache_ttl_seconds: float = 3600.0
+    cache_max_entries: int = 1000
+    cache_max_temperature: float = 0.7
+    # 可选：指定上游 Embedding 模型（如 BAAI/bge-m3）；为空时使用内置轻量本地向量化器
+    cache_embedding_model: str | None = None
+
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"
