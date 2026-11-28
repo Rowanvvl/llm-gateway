@@ -100,6 +100,14 @@ class Settings(BaseSettings):
     # 可选：指定上游 Embedding 模型（如 BAAI/bge-m3）；为空时使用内置轻量本地向量化器
     cache_embedding_model: str | None = None
 
+    # M5 智能路由参数（当客户端请求 model="auto" 时，按复杂度动态分流）
+    smart_route_alias: str = "auto"
+    smart_route_simple_model: str = "Qwen/Qwen2.5-7B-Instruct"
+    smart_route_medium_model: str = "Qwen/Qwen2.5-7B-Instruct"
+    smart_route_complex_model: str = "deepseek-ai/DeepSeek-V3"
+    smart_route_simple_threshold: float = 0.35
+    smart_route_complex_threshold: float = 0.65
+
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"

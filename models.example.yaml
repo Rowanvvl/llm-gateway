@@ -31,3 +31,10 @@ models:
 
 # 当请求的 model 不在上面 models 映射表里时，默认转发给哪个上游
 default_provider: siliconflow
+
+# M5 智能路由说明：
+# 当客户端请求 model="auto" 时，网关会自动评估复杂度并分流到以下环境变量指定的模型：
+#   GATEWAY_SMART_ROUTE_SIMPLE_MODEL=Qwen/Qwen2.5-7B-Instruct
+#   GATEWAY_SMART_ROUTE_MEDIUM_MODEL=Qwen/Qwen2.5-7B-Instruct
+#   GATEWAY_SMART_ROUTE_COMPLEX_MODEL=deepseek-ai/DeepSeek-V3
+

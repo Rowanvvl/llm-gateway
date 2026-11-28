@@ -23,6 +23,7 @@ from llm_gateway.rate_limit import (
 )
 from llm_gateway.router import DispatchResult, ModelRouter
 from llm_gateway.schemas import ChatCompletionRequest
+from llm_gateway.smart_router import RouteDecision, SmartRouter, route_headers
 
 logger = logging.getLogger("llm_gateway.chat")
 
@@ -45,10 +46,15 @@ def get_cache(request: Request) -> ResponseCache:
     return request.app.state.cache
 
 
+def get_smart_router(request: Request) -> SmartRouter:
+    return request.app.state.smart_router
+
+
 Router = Annotated[ModelRouter, Depends(get_router)]
 Authenticator = Annotated[KeyAuthenticator, Depends(get_authenticator)]
 Limiter = Annotated[RateLimiter, Depends(get_rate_limiter)]
 Cache = Annotated[ResponseCache, Depends(get_cache)]
+Smart = Annotated[SmartRouter, Depends(get_smart_router)]
 
 
 def get_current_client(
@@ -75,14 +81,16 @@ def _dispatch_headers(
     decision: RateLimitDecision | None = None,
     quota: TokenQuotaStatus | None = None,
     cache_lookup: CacheLookupResult | None = None,
+    route_decision: RouteDecision | None = None,
 ) -> dict[str, str]:
-    """把实际命中的上游、是否降级、限流与缓存状态写进响应头。"""
+    """把实际命中的上游、是否降级、限流、缓存与智能路由状态写进响应头。"""
     return {
         "X-Gateway-Provider": result.provider,
         "X-Gateway-Model": result.model,
         "X-Gateway-Fallback": "true" if result.fallback_used else "false",
         **rate_limit_headers(decision, quota),
         **(_cache_headers(cache_lookup) if cache_lookup else {}),
+        **route_headers(route_decision),
     }
 
 
@@ -132,27 +140,39 @@ async def chat_completions(
     authenticator: Authenticator,
     rate_limiter: Limiter,
     cache: Cache,
+    smart_router: Smart,
     client: CurrentClient,
 ):
     started = time.perf_counter()
 
-    # 1. M3 访问控制：先查模型权限，再查配额与限流
-    authenticator.check_model_access(client, body.model)
-    decision, quota = await _enforce_limits(client, rate_limiter)
-
     # exclude_unset=True：只转发客户端真正传了的字段，不额外添加默认值
     payload = body.model_dump(exclude_unset=True)
+
+    # 1. M5 智能路由：当客户端请求 model="auto" 时，按复杂度动态决定目标模型
+    route_decision: RouteDecision | None = None
+    effective_model = body.model
+    if smart_router.should_route(body.model):
+        override_tier = request.headers.get("x-gateway-route-tier")
+        route_decision = smart_router.route(payload, override_tier=override_tier)
+        effective_model = route_decision.selected_model
+        payload = {**payload, "model": effective_model}
+
+    # 2. M3 访问控制：按最终将调用的模型查权限，再查配额与限流（防止借 auto 越权调昂贵模型）
+    authenticator.check_model_access(client, effective_model)
+    decision, quota = await _enforce_limits(client, rate_limiter)
+
     bypass_header = _should_bypass_cache_from_headers(request)
 
-    # 2. M4 两级缓存查找（L1 精确 → L2 语义）
+    # 3. M4 两级缓存查找（L1 精确 → L2 语义）
     lookup = await cache.lookup(payload, bypass_header=bypass_header)
     if lookup.hit and lookup.response is not None:
         hit_headers = {
             "X-Gateway-Provider": "cache",
-            "X-Gateway-Model": body.model,
+            "X-Gateway-Model": effective_model,
             "X-Gateway-Fallback": "false",
             **rate_limit_headers(decision, quota),
             **_cache_headers(lookup),
+            **route_headers(route_decision),
         }
         if not body.stream:
             return JSONResponse(lookup.response, headers=hit_headers)
@@ -166,7 +186,7 @@ async def chat_completions(
             },
         )
 
-    # 3. 缓存未命中 → 走 M2 路由器请求上游
+    # 4. 缓存未命中 → 走 M2 路由器请求上游
     if not body.stream:
         result = await model_router.chat_completion(payload)
         await cache.store(payload, result.value, bypass_header=bypass_header)
@@ -175,7 +195,7 @@ async def chat_completions(
             quota = await rate_limiter.record_tokens(client.key_id, tokens, client.token_quota)
         return JSONResponse(
             result.value,
-            headers=_dispatch_headers(result, decision, quota, lookup),
+            headers=_dispatch_headers(result, decision, quota, lookup, route_decision),
         )
 
     # 开启计费时，尝试请上游在最后一个 SSE 包中附带真实 usage
@@ -185,7 +205,7 @@ async def chat_completions(
 
     result = await model_router.open_chat_stream(stream_payload)
     headers = {
-        **_dispatch_headers(result, decision, quota, lookup),
+        **_dispatch_headers(result, decision, quota, lookup, route_decision),
         "Cache-Control": "no-cache",
         # 告诉 Nginx 等反向代理不要缓冲，否则用户会看到文字“一坨一坨”地蹦出来
         "X-Accel-Buffering": "no",

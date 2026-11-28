@@ -37,6 +37,7 @@ from llm_gateway.errors import GatewayError, openai_error_body
 from llm_gateway.rate_limit import InMemoryRateLimiter, RateLimiter, RedisRateLimiter
 from llm_gateway.router import ModelRouter
 from llm_gateway.routes import chat
+from llm_gateway.smart_router import RouteTier, SmartRouter
 
 logger = logging.getLogger("llm_gateway")
 
@@ -80,6 +81,7 @@ def create_app(
     rate_limiter: RateLimiter | None = None,
     cache: ResponseCache | None = None,
     embedder: Embedder | None = None,
+    smart_router: SmartRouter | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -125,6 +127,16 @@ def create_app(
             routing_cfg,
             embedder=embedder,
             clock=clock,
+        )
+        app.state.smart_router = smart_router or SmartRouter(
+            alias=settings.smart_route_alias,
+            tier_models={
+                RouteTier.SIMPLE: settings.smart_route_simple_model,
+                RouteTier.MEDIUM: settings.smart_route_medium_model,
+                RouteTier.COMPLEX: settings.smart_route_complex_model,
+            },
+            simple_threshold=settings.smart_route_simple_threshold,
+            complex_threshold=settings.smart_route_complex_threshold,
         )
 
         logger.info(
@@ -188,6 +200,10 @@ def create_app(
     @app.get("/health/cache")
     async def health_cache(request: Request):
         return {"cache": request.app.state.cache.stats()}
+
+    @app.get("/health/routing")
+    async def health_routing(request: Request):
+        return {"routing": request.app.state.smart_router.stats()}
 
     app.include_router(chat.router)
     return app

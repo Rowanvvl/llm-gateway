@@ -9,7 +9,7 @@
 - [x] **M2 多模型接入**：多上游配置（`models.yaml`）、指数退避重试、故障自动切换（Fallback）、三态熔断器、上游健康观测
 - [x] **M3 访问控制**：虚拟 API Key 鉴权、模型白名单、Redis Lua 令牌桶限流（支持内存无缝降级）、Token 配额与 `/v1/me/usage`
 - [x] **M4 缓存**：L1 精确缓存（LRU + TTL）+ L2 语义缓存（余弦相似度、可插拔 Embedding、流式缓存回填与 `/health/cache`）
-- [ ] **M5 智能路由**：按请求难度选择模型
+- [x] **M5 智能路由**：`model="auto"` 按复杂度动态分流（simple / medium / complex）、请求头覆盖与 `/health/routing`
 - [ ] **M6 可观测性**：Prometheus + Grafana、链路追踪、成本看板
 - [ ] **M7 压测**：Locust 压测与性能报告
 
